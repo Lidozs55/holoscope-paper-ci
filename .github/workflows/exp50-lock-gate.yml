@@ -65,21 +65,25 @@ jobs:
           : > apt-skipped.txt
           for p in pkg-config libdbus-1-dev libglib2.0-dev libgtk-3-dev \
                    libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-                   protobuf-compiler clang libclang-dev \
+                   protobuf-compiler libprotobuf-dev clang libclang-dev \
                    libavutil-dev libavcodec-dev libavformat-dev libavfilter-dev libavdevice-dev \
                    libswscale-dev libswresample-dev \
                    libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev \
                    libx11-dev libxcb1-dev libxrandr-dev libxi-dev \
                    libpipewire-0.3-dev libspa-0.2-dev libxdo-dev libssl-dev \
                    libsqlite3-dev libzstd-dev liblzma-dev libbz2-dev cmake nasm \
-                   libseat-dev libprotobuf-dev protobuf-compiler; do
-            sudo apt-get install -y --no-install-recommends "$p" > /dev/null 2>&1 \
-              || { echo "$p" >> apt-skipped.txt; echo "SKIP $p"; }
+                   libseat-dev libdisplay-info-dev; do
+            if ! out=$(sudo apt-get install -y --no-install-recommends "$p" 2>&1); then
+              { echo "SKIP $p"; echo "$out" | tail -3; } >> apt-skipped.txt
+            fi
           done
-          echo "--- 关键工具可用性 ---"
-          protoc --version || echo "protoc MISSING"
-          pkg-config --modversion libpipewire-0.3 || echo "libpipewire MISSING"
-          ls /usr/include/libavcodec/avcodec.h >/dev/null 2>&1 && echo "ffmpeg headers OK" || echo "ffmpeg headers MISSING"
+          { echo "--- 关键工具可用性 ---"
+            protoc --version 2>&1 || echo "protoc MISSING"
+            pkg-config --modversion libpipewire-0.3 2>&1 || echo "libpipewire MISSING"
+            pkg-config --modversion libseat 2>&1 || echo "libseat MISSING"
+            pkg-config --modversion libdisplay-info 2>&1 || echo "libdisplay-info MISSING"
+          } > diagnostics.txt
+          cat diagnostics.txt
 
       - name: cargo check (strict --locked, fallback if lock stale)
         env:
@@ -116,13 +120,18 @@ jobs:
           name, repo, sha, rc, el, lc, ls, outcome = sys.argv[1:9]
           log = open('check.log', encoding='utf-8', errors='replace').read()
           meta = open('meta_strict.log', encoding='utf-8', errors='replace').read()
+          diag = open('diagnostics.txt', encoding='utf-8', errors='replace').read() \
+              if __import__('os').path.exists('diagnostics.txt') else ''
+          skipped = open('apt-skipped.txt', encoding='utf-8', errors='replace').read() \
+              if __import__('os').path.exists('apt-skipped.txt') else ''
           json.dump({
               "repo": name, "upstream": repo, "pinned_sha": sha,
               "outcome": outcome, "rc": int(rc), "elapsed_s": int(el),
               "lock_consistent": lc == "true", "lock_stale": ls == "true",
+              "diagnostics": diag[-800:], "apt_skipped": skipped[-1200:],
               "sample_errors": [l for l in log.splitlines() if 'error' in l][:6],
               "meta_error": [l for l in meta.splitlines() if 'error' in l][:3],
-              "log_tail": log[-2000:],
+              "log_tail": log[-6000:],
           }, open(f'gate-{name}.json', 'w', encoding='utf-8'), ensure_ascii=False)
           PY
 

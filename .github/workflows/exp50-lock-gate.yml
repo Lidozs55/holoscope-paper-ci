@@ -71,7 +71,8 @@ jobs:
                    libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev \
                    libx11-dev libxcb1-dev libxrandr-dev libxi-dev \
                    libpipewire-0.3-dev libspa-0.2-dev libxdo-dev libssl-dev \
-                   libsqlite3-dev libzstd-dev liblzma-dev libbz2-dev cmake nasm; do
+                   libsqlite3-dev libzstd-dev liblzma-dev libbz2-dev cmake nasm \
+                   libseat-dev libprotobuf-dev protobuf-compiler; do
             sudo apt-get install -y --no-install-recommends "$p" > /dev/null 2>&1 \
               || { echo "$p" >> apt-skipped.txt; echo "SKIP $p"; }
           done

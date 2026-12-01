@@ -91,6 +91,7 @@ jobs:
           NAME: ${{ matrix.name }}
           REPO: ${{ matrix.repo }}
           SHA: ${{ matrix.sha }}
+          PROTOC: /usr/bin/protoc
         run: |
           set +e
           start=$(date +%s)

@@ -1,0 +1,161 @@
+name: exp50-lock-gate
+# 实验一第 34 行：官方锁可编译门控（2026 年 50 仓数据集）。
+#
+# 定义与判读：
+#   1) lock_consistent：`cargo metadata --locked` 是否通过——检验提交的 Cargo.lock
+#      与清单是否自洽（不自洽的仓已在附录 A.3 单独记录）。
+#   2) compiles：先按 `cargo check --locked` 严格跑；若唯一失败原因是锁需更新
+#      （"cannot update the lock file"），退回普通 `cargo check` 并标 lock_stale，
+#      使「官方树可编译」与「官方锁严格冻结可编译」两个口径都可读。
+# 只有 compiles=true 的仓库进入后续可编译性对比；失败仓记为环境受限，不计入分母。
+on:
+  workflow_dispatch:
+    inputs:
+      repos_b64:
+        description: 'JSON 数组 [{name, repo, sha}] 的 base64（避免命令行引号被吞）'
+        required: true
+        type: string
+      timeout_seconds:
+        description: '单仓 cargo check 超时（秒）'
+        required: false
+        default: '1800'
+        type: string
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      repos: ${{ steps.gen.outputs.repos }}
+    steps:
+      - id: gen
+        env:
+          REPOS_B64: ${{ inputs.repos_b64 }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import base64, json, os
+          raw = base64.b64decode(os.environ["REPOS_B64"]).decode("utf-8")
+          items = json.loads(raw)
+          assert isinstance(items, list) and items, "repos 必须是非空数组"
+          for it in items:
+              assert it.get("name") and it.get("repo") and it.get("sha"), f"缺字段: {it}"
+          print("repos=" + json.dumps(items, separators=(",", ":")))
+          print(f"count={len(items)}")
+          PY
+
+  gate:
+    needs: matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        include: ${{ fromJson(needs.matrix.outputs.repos) }}
+    steps:
+      - name: Checkout pinned snapshot
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+
+      - name: Install common native build deps
+        run: |
+          sudo apt-get update -qq
+          : > apt-skipped.txt
+          for p in pkg-config libdbus-1-dev libglib2.0-dev libgtk-3-dev \
+                   libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+                   protobuf-compiler clang libclang-dev \
+                   libavutil-dev libavcodec-dev libavformat-dev libavfilter-dev libavdevice-dev \
+                   libswscale-dev libswresample-dev \
+                   libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev \
+                   libx11-dev libxcb1-dev libxrandr-dev libxi-dev \
+                   libpipewire-0.3-dev libspa-0.2-dev libxdo-dev libssl-dev \
+                   libsqlite3-dev libzstd-dev liblzma-dev libbz2-dev cmake nasm; do
+            sudo apt-get install -y --no-install-recommends "$p" > /dev/null 2>&1 \
+              || { echo "$p" >> apt-skipped.txt; echo "SKIP $p"; }
+          done
+          echo "--- 关键工具可用性 ---"
+          protoc --version || echo "protoc MISSING"
+          pkg-config --modversion libpipewire-0.3 || echo "libpipewire MISSING"
+          ls /usr/include/libavcodec/avcodec.h >/dev/null 2>&1 && echo "ffmpeg headers OK" || echo "ffmpeg headers MISSING"
+
+      - name: cargo check (strict --locked, fallback if lock stale)
+        env:
+          TIMEOUT_S: ${{ inputs.timeout_seconds }}
+          NAME: ${{ matrix.name }}
+          REPO: ${{ matrix.repo }}
+          SHA: ${{ matrix.sha }}
+        run: |
+          set +e
+          start=$(date +%s)
+          timeout "$TIMEOUT_S" cargo metadata --format-version 1 --locked > meta_strict.log 2>&1
+          meta_rc=$?
+          lock_consistent=false
+          [ $meta_rc -eq 0 ] && lock_consistent=true
+
+          lock_stale=false
+          timeout "$TIMEOUT_S" cargo check --locked --jobs 4 --message-format short > check_strict.log 2>&1
+          rc=$?
+          if [ $rc -ne 0 ] && grep -q "cannot update the lock file" check_strict.log; then
+            lock_stale=true
+            timeout "$TIMEOUT_S" cargo check --jobs 4 --message-format short > check.log 2>&1
+            rc=$?
+          else
+            cp check_strict.log check.log
+          fi
+          end=$(date +%s)
+          OUTCOME=compile_error
+          [ $rc -eq 0 ] && OUTCOME=pass
+          [ $rc -eq 124 ] && OUTCOME=timeout
+
+          python3 - "$NAME" "$REPO" "$SHA" "$rc" "$((end-start))" \
+                    "$lock_consistent" "$lock_stale" "$OUTCOME" <<'PY'
+          import json, sys
+          name, repo, sha, rc, el, lc, ls, outcome = sys.argv[1:9]
+          log = open('check.log', encoding='utf-8', errors='replace').read()
+          meta = open('meta_strict.log', encoding='utf-8', errors='replace').read()
+          json.dump({
+              "repo": name, "upstream": repo, "pinned_sha": sha,
+              "outcome": outcome, "rc": int(rc), "elapsed_s": int(el),
+              "lock_consistent": lc == "true", "lock_stale": ls == "true",
+              "sample_errors": [l for l in log.splitlines() if 'error' in l][:6],
+              "meta_error": [l for l in meta.splitlines() if 'error' in l][:3],
+              "log_tail": log[-2000:],
+          }, open(f'gate-{name}.json', 'w', encoding='utf-8'), ensure_ascii=False)
+          PY
+
+      - name: Upload per-repo result
+        uses: actions/upload-artifact@v4
+        with:
+          name: exp50-gate-${{ matrix.name }}
+          path: gate-${{ matrix.name }}.json
+          retention-days: 7
+
+  collect:
+    needs: [matrix, gate]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all per-repo results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: exp50-gate-*
+          path: results
+          merge-multiple: true
+      - name: Merge into one JSON
+        run: |
+          python3 - <<'PY'
+          import json, glob
+          rows = [json.load(open(p, encoding='utf-8')) for p in sorted(glob.glob('results/gate-*.json'))]
+          doc = {"n": len(rows), "pass": sum(1 for r in rows if r["outcome"] == "pass"),
+                 "rows": sorted(rows, key=lambda r: r["repo"])}
+          json.dump(doc, open('exp50-lock-gate.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+          print(f"rows={doc['n']} pass={doc['pass']}")
+          PY
+      - name: Upload merged result
+        uses: actions/upload-artifact@v4
+        with:
+          name: exp50-gate-all
+          path: exp50-lock-gate.json
+          retention-days: 30

@@ -1,0 +1,82 @@
+{
+ "t1__syft": {
+  "repos": 41,
+  "entries": 46599
+ },
+ "t1__cdxgen": {
+  "repos": 18,
+  "entries": 11918
+ },
+ "t1__crc": {
+  "repos": 41,
+  "entries": 21439
+ },
+ "t1__sbom-tool": {
+  "repos": 41,
+  "entries": 31791
+ },
+ "t1__ssg": {
+  "repos": 30,
+  "entries": 19376
+ },
+ "t1__holoscope": {
+  "repos": 41,
+  "entries": 26292
+ },
+ "t1-nocargo__syft": {
+  "repos": 41,
+  "entries": 46599
+ },
+ "t1-nocargo__cdxgen": {
+  "repos": 17,
+  "entries": 10770
+ },
+ "t1-nocargo__sbom-tool": {
+  "repos": 41,
+  "entries": 31791
+ },
+ "t1-nocargo__holoscope-nocargo": {
+  "repos": 41,
+  "entries": 27707
+ },
+ "t2__syft": {
+  "repos": 40,
+  "entries": 17620
+ },
+ "t2__cdxgen": {
+  "repos": 41,
+  "entries": 6836
+ },
+ "t2__crc": {
+  "repos": 40,
+  "entries": 21035
+ },
+ "t2__sbom-tool": {
+  "repos": 41,
+  "entries": 7230
+ },
+ "t2__holoscope": {
+  "repos": 41,
+  "entries": 26292
+ },
+ "t2-nocargo__syft": {
+  "repos": 40,
+  "entries": 17620
+ },
+ "t2-nocargo__cdxgen": {
+  "repos": 34,
+  "entries": 6095
+ },
+ "t2-nocargo__sbom-tool": {
+  "repos": 41,
+  "entries": 7230
+ },
+ "t2-nocargo__closure-static": {
+  "repos": 41,
+  "entries": 12321
+ },
+ "t3__manifestless-dir-closure": {
+  "repos": 41,
+  "entries": 21521
+ }
+}

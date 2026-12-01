@@ -1,0 +1,138 @@
+name: exp50-compile
+# 逐行「可编译仓库数」：把某工具在某档的 SBOM 版本写回 Cargo.toml 后 cargo check。
+#
+# 与门控工作流的分工：
+#   exp50-lock-gate  → 官方原样基线（决定哪些仓进入本实验）
+#   exp50-compile    → 各工具产物重建出的清单集合能否编译
+#
+# 改写规则与本地脚本 tools/ci_rewrite_and_check.py 一致：
+#   单一版本 → 精确 `=x.y.z`；多版本 → 取最高；无证据 → 删条目并清 feature 引用；
+#   开发依赖统一删除；path/git/workspace 继承保留；最后删除 Cargo.lock 再 cargo check。
+on:
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: '档（t1 / t1-nocargo / t2 / t2-nocargo）'
+        required: true
+        type: string
+      tool:
+        description: '工具标签（与 maps 文件名一致）'
+        required: true
+        type: string
+      repos_b64:
+        description: 'JSON 数组 [{name, repo, sha}] 的 base64'
+        required: true
+        type: string
+      timeout_seconds:
+        description: '单仓 cargo check 超时（秒）'
+        required: false
+        default: '3600'
+        type: string
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      repos: ${{ steps.gen.outputs.repos }}
+    steps:
+      - id: gen
+        env:
+          REPOS_B64: ${{ inputs.repos_b64 }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import base64, json, os
+          items = json.loads(base64.b64decode(os.environ["REPOS_B64"]).decode("utf-8"))
+          assert isinstance(items, list) and items
+          for it in items:
+              assert it.get("name") and it.get("repo") and it.get("sha"), f"缺字段: {it}"
+          print("repos=" + json.dumps(items, separators=(",", ":")))
+          print(f"count={len(items)}")
+          PY
+
+  check:
+    needs: matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        include: ${{ fromJson(needs.matrix.outputs.repos) }}
+    steps:
+      - name: Checkout pinned snapshot
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+
+      - name: Install common native build deps
+        run: |
+          sudo apt-get update -qq
+          for p in pkg-config libdbus-1-dev libglib2.0-dev libgtk-3-dev \
+                   libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+                   protobuf-compiler libprotobuf-dev clang libclang-dev \
+                   libavutil-dev libavcodec-dev libavformat-dev libavfilter-dev libavdevice-dev \
+                   libswscale-dev libswresample-dev \
+                   libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev \
+                   libx11-dev libxcb1-dev libxrandr-dev libxi-dev \
+                   libpipewire-0.3-dev libspa-0.2-dev libxdo-dev libssl-dev \
+                   libsqlite3-dev libzstd-dev liblzma-dev libbz2-dev cmake nasm \
+                   libseat-dev libdisplay-info-dev; do
+            sudo apt-get install -y --no-install-recommends "$p" > /dev/null 2>&1 || true
+          done
+
+      - name: Fetch rewrite tool and version map
+        env:
+          TIER: ${{ inputs.tier }}
+          TOOL: ${{ inputs.tool }}
+        run: |
+          base="https://raw.githubusercontent.com/Lidozs55/holoscope-paper-ci/main"
+          curl -fsSL "$base/tools/ci_rewrite_and_check.py" -o /tmp/rewrite.py
+          curl -fsSL "$base/maps/${TIER}__${TOOL}.json" -o /tmp/map.json
+          head -c 120 /tmp/map.json; echo
+
+      - name: Rewrite manifests from SBOM and cargo check
+        env:
+          TIMEOUT_S: ${{ inputs.timeout_seconds }}
+          NAME: ${{ matrix.name }}
+          PROTOC: /usr/bin/protoc
+        run: |
+          python3 /tmp/rewrite.py /tmp/map.json "$PWD" "$NAME" --timeout="$TIMEOUT_S"
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-${{ inputs.tier }}-${{ inputs.tool }}-${{ matrix.name }}
+          path: compile-*.json
+          retention-days: 14
+
+  collect:
+    needs: [matrix, check]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: compile-*
+          path: results
+          merge-multiple: true
+      - name: Merge
+        run: |
+          python3 - <<'PY'
+          import glob, json
+          rows = [json.load(open(p, encoding='utf-8')) for p in sorted(glob.glob('results/compile-*.json'))]
+          doc = {"n": len(rows),
+                 "pass": sum(1 for r in rows if r["outcome"] == "pass"),
+                 "rows": sorted(rows, key=lambda r: r["repo"])}
+          json.dump(doc, open('compile-summary.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+          print(f"rows={doc['n']} pass={doc['pass']}")
+          PY
+      - name: Upload merged
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-all
+          path: compile-summary.json
+          retention-days: 30

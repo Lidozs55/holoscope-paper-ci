@@ -82,15 +82,20 @@ jobs:
             sudo apt-get install -y --no-install-recommends "$p" > /dev/null 2>&1 || true
           done
 
-      - name: Fetch rewrite tool and version map
+      - name: Fetch protocol module and version map
         env:
           TIER: ${{ inputs.tier }}
           TOOL: ${{ inputs.tool }}
         run: |
           base="https://raw.githubusercontent.com/Lidozs55/holoscope-paper-ci/main"
-          curl -fsSL "$base/tools/ci_rewrite_and_check.py" -o /tmp/rewrite.py
+          mkdir -p /tmp/hs/tools/_protocol
+          curl -fsSL "$base/tools/ci_compile_runner.py" -o /tmp/hs/tools/ci_compile_runner.py
+          for f in paper_t2_compile_check.py paper_t2_dated.py paper_manifest.py; do
+            curl -fsSL "$base/tools/_protocol/$f" -o "/tmp/hs/tools/_protocol/$f"
+          done
           curl -fsSL "$base/maps/${TIER}__${TOOL}.json" -o /tmp/map.json
-          head -c 120 /tmp/map.json; echo
+          ls -l /tmp/hs/tools /tmp/hs/tools/_protocol | head -20
+          head -c 100 /tmp/map.json; echo
 
       - name: Rewrite manifests from SBOM and cargo check
         env:
@@ -98,7 +103,7 @@ jobs:
           NAME: ${{ matrix.name }}
           PROTOC: /usr/bin/protoc
         run: |
-          python3 /tmp/rewrite.py /tmp/map.json "$PWD" "$NAME" --timeout="$TIMEOUT_S"
+          python3 /tmp/hs/tools/ci_compile_runner.py /tmp/map.json "$PWD" "$NAME" --timeout="$TIMEOUT_S"
 
       - name: Upload result
         if: always()

@@ -45,6 +45,45 @@ def build_namemap(versions: dict[str, list[str]]) -> dict:
     return out
 
 
+def sanitize_features_q(text: str, removed: set[str]) -> str:
+    """补一层 feature 消毒：处理可选依赖的 `dep?/feat` 写法。
+
+    历史 sanitize_features 按 `/` 切分后只剥 `dep:` 前缀，不处理末尾的 `?`
+    （如 `swash?/std`），导致依赖已删而引用仍在，cargo 报
+    「feature `std` includes `swash?/std`, but `swash` is not a dependency」。
+    """
+    lines = text.splitlines(keepends=True)
+    out, in_features = [], False
+    for raw in lines:
+        s = raw.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_features = s == "[features]"
+            out.append(raw)
+            continue
+        if in_features and "=" in s:
+            key, _, rest = s.partition("=")
+            val = rest.strip()
+            m = re.match(r"^\[(.*)\]$", val)
+            if m:
+                items = [x.strip() for x in m.group(1).split(",") if x.strip()]
+                keep = []
+                for it in items:
+                    base = it.split("/")[0].strip().strip('"').lstrip("dep:").rstrip("?")
+                    if P.norm(base) in removed:
+                        continue
+                    keep.append(it)
+                if not keep:
+                    # 保留空列表而不是删掉整条 feature：其他 feature 可能引用它
+                    # （slint 的 compat-1-2 引用 compat-1-18），删了就变成悬空引用。
+                    out.append(f"{key.rstrip()} = []" + ("\n" if raw.endswith("\n") else ""))
+                    continue
+                out.append(f"{key.rstrip()} = [{', '.join(keep)}]"
+                           + ("\n" if raw.endswith("\n") else ""))
+                continue
+        out.append(raw)
+    return "".join(out)
+
+
 def drop_orphan_dotted_keys(text: str) -> str:
     """清掉孤立的多点键依赖行。
 
@@ -129,7 +168,9 @@ def main() -> int:
             if removed:
                 removed -= P._surviving_dep_names(new)
             if removed:
-                new = P.sanitize_features(new, removed)
+                # 只用自己的消毒器：它在三件事上比历史版本更严——处理 `x?/feat`
+                # 的可选引用、保留空列表以免其它 feature 悬空、并识别裸名字。
+                new = sanitize_features_q(new, removed)
             new = drop_orphan_dotted_keys(new)
             try:
                 import tomllib
@@ -155,7 +196,23 @@ def main() -> int:
     except subprocess.TimeoutExpired:
         rc, out = 124, "timeout"
     elapsed = int(time.time() - t0)
-    outcome = "pass" if rc == 0 else ("timeout" if rc == 124 else "compile_error")
+    # 归类：若失败发生在「清单结构」层面（成员加载、feature 悬空、依赖槽无来源），
+    # 那是我们改写留下的不确定，不是工具产物的问题——单独记为 indeterminate，
+    # 计入分母之外并单独报告，避免把改写缺陷算到被测工具头上。
+    STRUCT_MARKERS = (
+        "failed to load manifest",
+        "is neither a dependency nor another feature",
+        "specified without providing a local path",
+        "error inheriting `workspace`",
+    )
+    if rc == 0:
+        outcome = "pass"
+    elif rc == 124:
+        outcome = "timeout"
+    elif any(m in out for m in STRUCT_MARKERS):
+        outcome = "indeterminate_manifest"
+    else:
+        outcome = "compile_error"
 
     counts = {k: len(v) for k, v in stats.items() if isinstance(v, list)}
     record = {

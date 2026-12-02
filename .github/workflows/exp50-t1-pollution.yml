@@ -1,0 +1,121 @@
+name: exp50-t1-pollution
+# T1 协议（2026-12 修订）：不测「SBOM 回填能否编译」，改测
+#   「工具在原位运行时会不会改写用户的 Cargo.toml / Cargo.lock，改了之后还能不能编译」。
+#
+# 依据：若工具不改锁/清单，其 T1 可编译性恒等于 `cargo check --locked`（官方锁门控），
+# 无需再测；只有会（直接或间接）改动锁/清单的工具才单独测，且测的是"污染后的树"。
+#
+# 每仓一个 job：checkout 固定快照 → 装工具 → 记录 git 状态 → 原位运行 → 记录 git 状态
+# → 若 Cargo.* 有变更则执行 cargo check（记录是否仍可编译）。
+on:
+  workflow_dispatch:
+    inputs:
+      repos_b64:
+        description: 'JSON 数组 [{name, repo, sha}] 的 base64'
+        required: true
+        type: string
+      tools:
+        description: '逗号分隔：crc,cdxgen'
+        required: true
+        default: 'crc,cdxgen'
+        type: string
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      repos: ${{ steps.gen.outputs.repos }}
+    steps:
+      - id: gen
+        env:
+          REPOS_B64: ${{ inputs.repos_b64 }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import base64, json, os
+          items = json.loads(base64.b64decode(os.environ["REPOS_B64"]).decode("utf-8"))
+          assert items
+          print("repos=" + json.dumps(items, separators=(",", ":")))
+          PY
+
+  pollute:
+    needs: matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        include: ${{ fromJson(needs.matrix.outputs.repos) }}
+    steps:
+      - name: Checkout pinned snapshot
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install tools
+        env:
+          TOOLS: ${{ inputs.tools }}
+        run: |
+          IFS=',' read -ra arr <<< "$TOOLS"
+          for t in "${arr[@]}"; do
+            case "$t" in
+              cdxgen) npm install -g @cyclonedx/cdxgen@10.9.2 > /dev/null 2>&1 || echo "cdxgen install failed" ;;
+              crc)    cargo install cargo-cyclonedx --version 0.5.1 --locked > /dev/null 2>&1 || echo "crc install failed" ;;
+            esac
+          done
+          cdxgen --version 2>/dev/null || true
+
+      - name: Fetch probe script
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/Lidozs55/holoscope-paper-ci/main/tools/probe_pollution.py" -o /tmp/probe.py
+
+      - name: Probe pollution in place
+        env:
+          TOOLS: ${{ inputs.tools }}
+          NAME: ${{ matrix.name }}
+        run: |
+          set +e
+          git config --global --add safe.directory "$PWD"
+          for t in $(echo "$TOOLS" | tr ',' ' '); do
+            python3 /tmp/probe.py "$t" "$NAME" --timeout=1800
+            git checkout -- . 2>/dev/null
+          done
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pollute-${{ matrix.name }}
+          path: pollute-*.json
+          retention-days: 14
+
+  collect:
+    needs: [matrix, pollute]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pollute-*
+          path: results
+          merge-multiple: true
+      - name: Merge
+        run: |
+          python3 - <<'PY'
+          import glob, json
+          rows = [json.load(open(p, encoding='utf-8')) for p in sorted(glob.glob('results/pollute-*.json'))]
+          doc = {"n": len(rows), "polluted": sum(1 for r in rows if r["polluted"]), "rows": rows}
+          json.dump(doc, open('pollution-summary.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+          print(f"rows={doc['n']} polluted={doc['polluted']}")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pollution-all
+          path: pollution-summary.json
+          retention-days: 30

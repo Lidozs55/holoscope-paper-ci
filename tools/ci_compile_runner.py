@@ -25,9 +25,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent / "_protocol"))
 import paper_t2_compile_check as P  # noqa: E402
 
+SEMVER = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-+]+)?$")
+
 
 def build_namemap(versions: dict[str, list[str]]) -> dict:
-    """版本映射 → 协议模块的 namemap：{归一名: ("pin", 版本)}，取最高语义版本（v1）。"""
+    """版本映射 → 协议模块的 namemap：{归一名: ("pin", 版本)}。
+
+    只接受具体语义版本：工具可能把要求串（`^1.0` / `=0.8.2`）或路径串
+    （`path+libraries/x`）写进 version 字段，拿去钉会造出 `==0.8.2`、
+    `=path+…` 这类非法要求，cargo 会直接拒收清单。这类按协议视为无版本证据。
+    """
     def semkey(v: str):
         parts = []
         for x in str(v).split("."):
@@ -39,7 +46,8 @@ def build_namemap(versions: dict[str, list[str]]) -> dict:
 
     out = {}
     for name, vs in versions.items():
-        vals = [v for v in (vs or []) if v]
+        vals = [str(v).strip() for v in (vs or [])]
+        vals = [v for v in vals if SEMVER.match(v)]
         if not vals:
             continue
         out[P.norm(name)] = ("pin", sorted(vals, key=semkey)[-1])
@@ -206,9 +214,16 @@ def main() -> int:
             timeout = int(a.split("=", 1)[1])
 
     doc = json.loads(Path(map_path).read_text(encoding="utf-8"))
+    # 基线组必须显式声明（--baseline）；不能用「映射为空」来推断，否则某工具
+    # 对某仓没有产物时会被误当成基线去编译，虚高该工具的通过数。
+    baseline = "--baseline" in sys.argv
+    if not baseline and name not in doc:
+        record = {"repo": name, "outcome": "no_artifact", "rc": None, "elapsed_s": 0,
+                  "manifests_rewritten": 0, "note": "该工具在此仓无有效产物，不参与编译"}
+        Path(f"compile-{name}.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps({"repo": name, "outcome": "no_artifact"}, ensure_ascii=False))
+        return 0
     versions = doc.get(name, {}) if isinstance(doc.get(name), dict) else {}
-    # 基线组（map 为空）：作者原清单不钉版本，只删开发依赖，作为环境噪声的参照。
-    baseline = not versions
     namemap = {} if baseline else build_namemap(versions)
     # 需求感知的选版池：同名若有多个版本（26k 条目里约 2.3k 个如此，涉及 40/41 仓），
     # 「取最高」会给需要旧主版本的消费者钉错版本，产生假的版本解析失败。

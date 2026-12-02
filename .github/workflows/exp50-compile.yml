@@ -103,7 +103,9 @@ jobs:
           NAME: ${{ matrix.name }}
           PROTOC: /usr/bin/protoc
         run: |
-          python3 /tmp/hs/tools/ci_compile_runner.py /tmp/map.json "$PWD" "$NAME" --timeout="$TIMEOUT_S"
+          EXTRA=""
+          if [ "${{ inputs.tool }}" = "baseline" ]; then EXTRA="--baseline"; fi
+          python3 /tmp/hs/tools/ci_compile_runner.py /tmp/map.json "$PWD" "$NAME" --timeout="$TIMEOUT_S" $EXTRA
 
       - name: Upload result
         if: always()

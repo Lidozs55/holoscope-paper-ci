@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -82,6 +83,71 @@ def sanitize_features_q(text: str, removed: set[str]) -> str:
                 continue
         out.append(raw)
     return "".join(out)
+
+
+def sanitize_features_against_manifest(text: str) -> str:
+    """按清单自身声明做 feature 消毒（结构自洽的保证）。
+
+    删掉依赖槽后，[features] 里可能留下悬空引用，cargo 会拒收整份清单
+    （`feature X includes Y which is neither a dependency nor another feature`）。
+    这里不依赖「我们删了什么」，而是直接读改写后的清单：只要某个引用既不是
+    本清单声明的依赖（含 target/workspace 表、改名后的键名），也不是本清单
+    定义的另一条 feature，就把它从 feature 列表里移除；列表清空则保留为空
+    列表（保持被其它 feature 引用时仍然合法）。
+    """
+    import tomllib
+
+    try:
+        data = tomllib.loads(text)
+    except Exception:  # noqa: BLE001
+        return text
+
+    def keys(tbl) -> set[str]:
+        return {P.norm(str(k)) for k in tbl} if isinstance(tbl, dict) else set()
+
+    deps: set[str] = set()
+    for name in ("dependencies", "dev-dependencies", "build-dependencies"):
+        deps |= keys(data.get(name))
+    for target in (data.get("target") or {}).values():
+        if isinstance(target, dict):
+            for name in ("dependencies", "dev-dependencies", "build-dependencies"):
+                deps |= keys(target.get(name))
+    ws = data.get("workspace") if isinstance(data.get("workspace"), dict) else {}
+    deps |= keys(ws.get("dependencies"))
+    feats = data.get("features") if isinstance(data.get("features"), dict) else {}
+    feat_names = keys(feats)
+
+    def valid_item(it: str) -> bool:
+        raw_name = str(it).strip().strip('"')
+        if "/" in raw_name:
+            base = raw_name.split("/")[0].lstrip("dep:").rstrip("?")
+            return P.norm(base) in deps
+        if raw_name.startswith("dep:"):
+            return P.norm(raw_name[4:]) in deps
+        n = P.norm(raw_name)
+        return n in deps or n in feat_names
+
+    # 按节重写：feature 数组常写成跨多行，逐行正则处理不了，这里直接整段替换。
+    lines = text.splitlines(keepends=True)
+    start = end = None
+    for idx, raw in enumerate(lines):
+        s = raw.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if s == "[features]":
+                start = idx
+            elif start is not None:
+                end = idx
+                break
+    if start is None:
+        return text
+    if end is None:
+        end = len(lines)
+
+    block = ["[features]\n"]
+    for key, items in feats.items():
+        kept = [str(x) for x in (items or []) if valid_item(x)]
+        block.append(f"{json.dumps(key)} = [{', '.join(json.dumps(k) for k in kept)}]\n")
+    return "".join(lines[:start] + block + lines[end:])
 
 
 def drop_orphan_dotted_keys(text: str) -> str:
@@ -178,10 +244,9 @@ def main() -> int:
             if removed:
                 removed -= P._surviving_dep_names(new)
             if removed:
-                # 只用自己的消毒器：它在三件事上比历史版本更严——处理 `x?/feat`
-                # 的可选引用、保留空列表以免其它 feature 悬空、并识别裸名字。
                 new = sanitize_features_q(new, removed)
             new = drop_orphan_dotted_keys(new)
+            new = sanitize_features_against_manifest(new)
             try:
                 import tomllib
                 tomllib.loads(new)
@@ -197,6 +262,25 @@ def main() -> int:
         lock.unlink()
 
     t0 = time.time()
+    env = dict(os.environ)
+    env.setdefault("RUSTUP_TOOLCHAIN", "stable")  # 绕过仓库钉的工具链（本地校验用）
+    if "--validate-only" in sys.argv:
+        # 只校验清单结构：cargo metadata --no-deps 能否加载整个工作区
+        try:
+            r = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                               cwd=str(root), capture_output=True, text=True,
+                               timeout=600, env=env)
+            rc, out = r.returncode, (r.stdout or "") + (r.stderr or "")
+        except subprocess.TimeoutExpired:
+            rc, out = 124, "timeout"
+        outcome = "validate_ok" if rc == 0 else "validate_fail"
+        chain = [l.strip() for l in out.splitlines()
+                 if l.strip().startswith(("Caused by", "error", "feature", "failed", "dependency"))][:8]
+        doc = {"repo": name, "outcome": outcome, "rc": rc, "chain": chain,
+               "manifests_rewritten": touched}
+        Path(f"compile-{name}.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps({"repo": name, "outcome": outcome, "chain": chain[:3]}, ensure_ascii=False))
+        return 0
     try:
         r = subprocess.run(
             ["cargo", "check", "--jobs", "4", "--message-format", "short"],

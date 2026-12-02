@@ -142,6 +142,13 @@ def main() -> int:
     doc = json.loads(Path(map_path).read_text(encoding="utf-8"))
     versions = doc.get(name, {}) if isinstance(doc.get(name), dict) else {}
     namemap = build_namemap(versions)
+    # 需求感知的选版池：同名若有多个版本（26k 条目里约 2.3k 个如此，涉及 40/41 仓），
+    # 「取最高」会给需要旧主版本的消费者钉错版本，产生假的版本解析失败。
+    # 这里把全部版本作为候选池交给协议的 v2 选版链，按作者要求挑最高的兼容版本。
+    resolver = {
+        "edges": {},
+        "vers": {P.norm(n): set(v for v in (vs or []) if v) for n, vs in versions.items()},
+    }
 
     stats: dict = {}
     touched, bad = 0, []
@@ -152,7 +159,7 @@ def main() -> int:
         text = toml.read_text(encoding="utf-8", errors="replace")
         try:
             new = P.transform_manifest(text, namemap, stats, str(rel),
-                                       keep_unknown=False, resolver=None)
+                                       keep_unknown=False, resolver=resolver)
         except Exception as exc:  # noqa: BLE001
             bad.append(f"{rel}: {exc}")
             continue

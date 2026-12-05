@@ -9,6 +9,10 @@ Cargo.toml 后能否通过 `cargo check`；不能提供可消费产物的工具�
 1. 版本注入：SBOM 组件有精确版本 → 依赖槽改写为 "=版本" 钉住；
    无精确版本但带 HoloScope version_candidates_json → 取最高候选版本钉成精确版本；
    version_ranges 是展示串，不写入 Cargo requirement；确实无版本证据 → 删除该依赖槽。
+   同时按被钉住的 (名字, 版本) 在仓库根写一份局部 seed Cargo.lock：Cargo 允许已下架
+   （yanked）版本留在锁文件里，却拒绝把 "=已下架版本" 写进清单要求（
+   `failed to select a version ... is yanked`）；只写清单会把「工具如实报告了一个
+   已下架版本」误记成解析失败。校验和与依赖边留给 cargo 解析时补全。
 3. 注册表环境：今日 rsproxy 镜像（与本机 ~/.cargo/config.toml 相同配置），
    隔离 CARGO_HOME、全组共享下载缓存；所有组（含 baseline）同一环境。
    不用冻结快照：快照是评分输入，消费侧编译测的是真实可用性，且
@@ -108,6 +112,30 @@ OWN_FILES = {"declared": "ours.cdx.json",  # 本工具 T2 各变体目录（ours
 
 def norm(n: str) -> str:
     return n.lower().replace("_", "-")
+
+
+SEED_LOCK_SRC = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+def write_seed_lock(root: Path, pins) -> int:
+    """把已钉住的 (名字, 版本) 写成仓库根的局部 seed Cargo.lock。
+
+    只列清单里真正写成 "=版本" 的组件：cargo 解析时优先沿用锁里的版本，
+    已下架版本因此合法（清单里的 "=已下架版本" 会被 cargo 直接拒绝）。
+    校验和与依赖边不写，交给 cargo 解析时补全；未列出的传递依赖照常新解析。
+    """
+    entries = sorted({p for p in pins if "@" in p})
+    if not entries:
+        return 0
+    out = ["# seed lock: SBOM 钉住的版本（校验和由 cargo 解析时补全）\nversion = 4\n"]
+    for entry in entries:
+        name, _, ver = entry.rpartition("@")
+        if not name or not ver:
+            continue
+        out.append(f'\n[[package]]\nname = "{name}"\nversion = "{ver}"\n'
+                   f'source = "{SEED_LOCK_SRC}"\n')
+    (root / "Cargo.lock").write_text("".join(out), encoding="utf-8")
+    return len(entries)
 
 
 SEMVER_RE = re.compile(r'^\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$')
@@ -519,6 +547,8 @@ def process_entry(key, first_line, namemap, stats, fname,
         stats.setdefault("removed_noversion", []).append(f"{fname}:{key}")
         return "remove", None
     stats.setdefault("injected", []).append(f"{fname}:{key} {s}")
+    if target[0] == "pin":
+        stats.setdefault("seed_pins", []).append(f"{real}@{target[1]}")
     if re.match(r'^"([^"]*)"$', rest.strip()):
         return "emit", f'{key} = {s}'
     if re.match(r'^\{', rest.strip()):
@@ -738,6 +768,9 @@ def transform_manifest(text, namemap, stats, fname, keep_unknown=False,
             if target is not None and spec_for(target) is not None:
                 s = spec_for(target)
                 stats.setdefault("injected", []).append(f"{fname}:{mm.group(1)} [ws {s}]")
+                if target[0] == "pin":
+                    stats.setdefault("seed_pins", []).append(
+                        f"{real_name(mm.group(1), joined)}@{target[1]}")
                 nv = re.sub(r'(\bversion\s*=\s*)"[^"]*"',
                             lambda mt: f'{mt.group(1)}{s}', joined)
                 if nv == joined:
@@ -881,6 +914,9 @@ def graft(repo: str, resolver: dict | None, group: str):
             stats.setdefault("toml_invalid_kept_orig", []).append(f"{rel}: {e}")
             new = text
         src.write_text(new, encoding="utf-8")
+    pins = stats.get("seed_pins", [])
+    if pins:
+        stats["seed_lock_entries"] = write_seed_lock(dst, pins)
     return dst, stats
 
 

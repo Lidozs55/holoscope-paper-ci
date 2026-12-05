@@ -7,7 +7,9 @@
   - [dev-dependencies] 整节删除，并消毒 [features] 中的悬空引用
   - [workspace.dependencies]：只注入、不删除（成员结构性引用）
   - path= / git= / workspace=true：视为项目结构，原样保留
-  - 改写后删除 Cargo.lock，执行 cargo check
+  - 改写后删除 Cargo.lock，按 SBOM 报告的 (名字, 版本) 写一份 seed Cargo.lock
+    （直接依赖的钉版本 + 传递依赖的具体版本；cargo 沿用锁里的版本，已下架版本
+    因此合法），再执行 cargo check
 
 用法：
   python ci_compile_runner.py <map.json> <repo_root> <repo_name> [--timeout=3600]
@@ -235,11 +237,17 @@ def main() -> int:
 
     stats: dict = {}
     touched, bad = 0, []
+    local_pkgs: set[str] = set()
     for toml in sorted(root.rglob("Cargo.toml")):
         rel = toml.relative_to(root)
         if "target" in rel.parts or ".git" in rel.parts:
             continue
         text = toml.read_text(encoding="utf-8", errors="replace")
+        m_pkg = re.search(r"(?ms)^\[package\]\s*$(.*?)(?=^\[|\Z)", text)
+        if m_pkg:
+            m_name = re.search(r'(?m)^\s*name\s*=\s*"([^"]+)"', m_pkg.group(1))
+            if m_name:
+                local_pkgs.add(m_name.group(1))
         try:
             new = P.transform_manifest(text, namemap, stats, str(rel),
                                        keep_unknown=baseline,
@@ -275,6 +283,27 @@ def main() -> int:
         if ".git" in lock.parts:
             continue
         lock.unlink()
+
+    # 局部 seed 锁：把 SBOM 报告的 (名字, 版本) 写成仓库根 Cargo.lock。
+    # ① 直接依赖被钉成 "=版本"，Cargo 允许已下架（yanked）版本留在锁里、却拒绝把
+    #    "=已下架版本" 写进清单要求——只写清单会把「工具如实报告了一个已下架版本」
+    #    误记成解析失败；
+    # ② SBOM 里报告了完整闭包的工具，其传递依赖版本也一并进锁，避免 cargo 重新
+    #    解析时把传递依赖漂移到更新的版本（MSRV 不兼容就是这么暴露的：仓库钉的
+    #    旧工具链编不了新版依赖）。只列 (名字, 版本)：校验和与依赖边由 cargo 补全，
+    #    不满足清单要求或根本没被解析到的条目会被 cargo 丢弃，不会洗白错误版本。
+    local_names = {P.norm(n) for n in local_pkgs}
+    seed_pins = set(stats.get("seed_pins", []))
+    for crate, vs in (versions or {}).items():
+        if not isinstance(vs, (list, tuple)):
+            continue
+        if P.norm(str(crate)) in local_names:
+            continue  # 工作区本地包不能以 registry 条目出现在锁里
+        for v in vs:
+            if isinstance(v, str) and P.SEMVER_RE.match(v.strip()):
+                seed_pins.add(f"{crate}@{v.strip()}")
+    seed_pins = sorted(seed_pins)
+    seed_entries = P.write_seed_lock(root, seed_pins) if seed_pins else 0
 
     t0 = time.time()
     env = dict(os.environ)
@@ -324,6 +353,18 @@ def main() -> int:
         outcome = "compile_error"
 
     counts = {k: len(v) for k, v in stats.items() if isinstance(v, list)}
+    # seed 锁生效度：最终锁里仍保留的种子版本数（cargo 可能因要求不满足而改写）
+    seed_kept = 0
+    final_lock = root / "Cargo.lock"
+    if seed_entries and final_lock.exists():
+        kept = set()
+        text = final_lock.read_text(encoding="utf-8", errors="replace")
+        for blk in text.split("[[package]]")[1:]:
+            mn = re.search(r'^name\s*=\s*"([^"]+)"', blk, re.M)
+            mv = re.search(r'^version\s*=\s*"([^"]+)"', blk, re.M)
+            if mn and mv:
+                kept.add(f"{mn.group(1)}@{mv.group(1)}")
+        seed_kept = sum(1 for p in seed_pins if p in kept)
     record = {
         "repo": name, "outcome": outcome, "rc": rc, "elapsed_s": elapsed,
         "manifests_rewritten": touched,
@@ -332,6 +373,9 @@ def main() -> int:
         "removed_noversion": counts.get("removed_noversion", 0),
         "dev_removed": counts.get("dev_removed", 0),
         "v2_picked": counts.get("v2_picked", 0),
+        "seed_lock_entries": seed_entries,
+        "seed_kept": seed_kept,
+        "seed_dropped": sorted(set(seed_pins) - kept)[:8] if seed_entries else [],
         "invalid_after_rewrite": bad[:5],
         "sample_errors": [l for l in out.splitlines() if l.lstrip().startswith("error")][:6],
         "log_tail": out[-3000:],

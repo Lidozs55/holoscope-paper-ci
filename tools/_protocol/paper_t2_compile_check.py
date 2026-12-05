@@ -160,8 +160,17 @@ def workspace_member_tomls(root: Path) -> set[Path]:
         return out
     excludes = [str(x).replace("\\", "/") for x in (ws.get("exclude") or [])]
     for pat in ws.get("members") or []:
-        pat = str(pat).replace("\\", "/")
-        for hit in root.glob(pat):
+        pat = str(pat).replace("\\", "/").strip()
+        if pat in ("", ".", "./"):
+            continue  # 根本身已经加入
+        try:
+            hits = list(root.glob(pat))
+        except ValueError:  # 非法的 glob（如不含通配的绝对路径片段）
+            hits = []
+        if not hits:
+            direct = root / pat
+            hits = [direct] if direct.exists() else []
+        for hit in hits:
             rel = hit.relative_to(root).as_posix()
             if any(rel == ex or rel.startswith(ex.rstrip("/") + "/") for ex in excludes):
                 continue

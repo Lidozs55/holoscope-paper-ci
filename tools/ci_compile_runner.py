@@ -239,6 +239,7 @@ def main() -> int:
     touched, bad = 0, []
     local_pkgs: set[str] = set()
     repo_reqs = {} if baseline else P.collect_requirements(root)
+    members = set() if baseline else P.workspace_member_tomls(root)
     for toml in sorted(root.rglob("Cargo.toml")):
         rel = toml.relative_to(root)
         if "target" in rel.parts or ".git" in rel.parts:
@@ -249,6 +250,8 @@ def main() -> int:
             m_name = re.search(r'(?m)^\s*name\s*=\s*"([^"]+)"', m_pkg.group(1))
             if m_name:
                 local_pkgs.add(m_name.group(1))
+        if members and toml not in members:
+            continue  # vendored 的第三方 crate：只读，不改
         try:
             new = P.transform_manifest(text, namemap, stats, str(rel),
                                        keep_unknown=baseline,
@@ -315,6 +318,7 @@ def main() -> int:
         try:
             r = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"],
                                cwd=str(root), capture_output=True, text=True,
+                               encoding="utf-8", errors="replace",
                                timeout=600, env=env)
             rc, out = r.returncode, (r.stdout or "") + (r.stderr or "")
         except subprocess.TimeoutExpired:
@@ -331,6 +335,7 @@ def main() -> int:
         r = subprocess.run(
             ["cargo", "check", "--jobs", "4", "--message-format", "short"],
             cwd=str(root), capture_output=True, text=True, timeout=timeout,
+            encoding="utf-8", errors="replace",
         )
         rc, out = r.returncode, (r.stdout + r.stderr)
     except subprocess.TimeoutExpired:

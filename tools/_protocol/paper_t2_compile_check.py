@@ -138,6 +138,39 @@ def write_seed_lock(root: Path, pins) -> int:
     return len(entries)
 
 
+def workspace_member_tomls(root: Path) -> set[Path]:
+    """本仓自己的清单（工作区成员 + 根），不含随仓库 vendored 的第三方 crate。
+
+    只改写成员清单：`vendor/…`、`third_party/…` 这类路径依赖是**依赖本身的源码**，
+    删掉其中的依赖槽会改动 crate 自身（例如 cosmic-text 的 swash 特性被抹掉），
+    那已经不是「消费这份 SBOM」，而是把依赖改坏。obscura 就是这样失败的。
+    """
+    import tomllib
+    root_toml = root / "Cargo.toml"
+    out: set[Path] = set()
+    if not root_toml.exists():
+        return out
+    out.add(root_toml)
+    try:
+        doc = tomllib.loads(root_toml.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return out
+    ws = doc.get("workspace")
+    if not isinstance(ws, dict):
+        return out
+    excludes = [str(x).replace("\\", "/") for x in (ws.get("exclude") or [])]
+    for pat in ws.get("members") or []:
+        pat = str(pat).replace("\\", "/")
+        for hit in root.glob(pat):
+            rel = hit.relative_to(root).as_posix()
+            if any(rel == ex or rel.startswith(ex.rstrip("/") + "/") for ex in excludes):
+                continue
+            cand = hit / "Cargo.toml" if hit.is_dir() else hit
+            if cand.is_file():
+                out.add(cand)
+    return out
+
+
 def collect_requirements(root: Path) -> dict[str, set[str]]:
     """预扫整个仓：包名 → 该包在依赖槽里出现过的全部版本要求。
 
@@ -947,10 +980,13 @@ def graft(repo: str, resolver: dict | None, group: str):
     nm = resolver["name"] if resolver else {}
     keep_unknown = resolver is None  # baseline：只删 dev-dependencies，作者版本要求原样
     repo_reqs = {} if keep_unknown else collect_requirements(dst)
+    members = workspace_member_tomls(dst)
     for src in sorted(dst.rglob("Cargo.toml")):
         rel = src.relative_to(dst)
         if "target" in rel.parts:
             continue
+        if members and src not in members:
+            continue  # vendored 的第三方 crate：只读，不改
         text = src.read_text(encoding="utf-8", errors="replace")
         new = transform_manifest(text, nm, stats, str(rel),
                                  keep_unknown=keep_unknown, resolver=resolver,

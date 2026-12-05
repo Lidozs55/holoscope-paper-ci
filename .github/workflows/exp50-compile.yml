@@ -87,7 +87,7 @@ jobs:
           TIER: ${{ inputs.tier }}
           TOOL: ${{ inputs.tool }}
         run: |
-          base="https://raw.githubusercontent.com/Lidozs55/holoscope-paper-ci/main"
+          base="https://raw.githubusercontent.com/Lidozs55/holoscope-paper-ci/${{ github.sha }}"
           mkdir -p /tmp/hs/tools/_protocol
           curl -fsSL "$base/tools/ci_compile_runner.py" -o /tmp/hs/tools/ci_compile_runner.py
           for f in paper_t2_compile_check.py paper_t2_dated.py paper_manifest.py; do

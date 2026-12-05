@@ -77,7 +77,7 @@ def sanitize_features_q(text: str, removed: set[str]) -> str:
                 items = [x.strip() for x in m.group(1).split(",") if x.strip()]
                 keep = []
                 for it in items:
-                    base = it.split("/")[0].strip().strip('"').lstrip("dep:").rstrip("?")
+                    base = it.split("/", 1)[0].strip().strip('"').removeprefix("dep:").rstrip("?")
                     if P.norm(base) in removed:
                         continue
                     keep.append(it)
@@ -128,10 +128,10 @@ def sanitize_features_against_manifest(text: str) -> str:
     def valid_item(it: str) -> bool:
         raw_name = str(it).strip().strip('"')
         if "/" in raw_name:
-            base = raw_name.split("/")[0].lstrip("dep:").rstrip("?")
+            base = raw_name.split("/", 1)[0].removeprefix("dep:").rstrip("?")
             return P.norm(base) in deps
         if raw_name.startswith("dep:"):
-            return P.norm(raw_name[4:]) in deps
+            return P.norm(raw_name.removeprefix("dep:")) in deps
         n = P.norm(raw_name)
         return n in deps or n in feat_names
 

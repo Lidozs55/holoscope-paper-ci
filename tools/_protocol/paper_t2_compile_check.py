@@ -536,29 +536,36 @@ def process_entry(key, first_line, namemap, stats, fname,
 
 def sanitize_features(text: str, removed: set) -> str:
     """删除的依赖槽不能再被 [features] 引用：剔除 crate/feature、dep:crate、
-    裸可选依赖名三类元素；数组元素全剔后保留空数组（合法）。"""
+    裸可选依赖名（含 crate?/feat）三类元素；数组元素全剔后保留空数组（合法）。"""
     if not removed:
         return text
     lines = text.splitlines()
     out = []
     in_feat = False
     agg = []
+
+    def is_removed_ref(e: str) -> bool:
+        if "/" in e:
+            base = e.split("/", 1)[0].removeprefix("dep:").rstrip("?")
+            return norm(base) in removed
+        if e.startswith("dep:"):
+            return norm(e.removeprefix("dep:")) in removed
+        return norm(e) in removed
+
     def flush_agg():
         nonlocal agg
         if not agg:
             return
         joined = " ".join(x.strip() for x in agg)
-        m = re.match(r'^([\w-]+)\s*=\s*\[(.*)\]\s*(#.*)?$', joined)
+        m = re.match(r'^([\w.-]+)\s*=\s*\[(.*)\]\s*(#.*)?$', joined)
         if m and agg[0].lstrip().startswith(m.group(1)):
             elems = re.findall(r'"([^"]*)"', m.group(2))
-            kept = [e for e in elems
-                    if not (("/" in e and norm(e.split("/", 1)[0]) in removed)
-                            or e.startswith("dep:") and norm(e[4:]) in removed
-                            or norm(e) in removed)]
+            kept = [e for e in elems if not is_removed_ref(e)]
             if len(kept) != len(elems):
                 joined = f'{m.group(1)} = [{", ".join(json.dumps(e) for e in kept)}]'
         out.append(joined)
         agg = []
+
     for line in lines:
         sec = line.strip()
         if sec.startswith("["):
@@ -566,13 +573,15 @@ def sanitize_features(text: str, removed: set) -> str:
             in_feat = re.match(r'^\[\s*features\s*\]', sec) is not None
             out.append(line)
             continue
-        if in_feat and re.match(r'^\s*[\w-]+\s*=', line):
+        if in_feat and re.match(r'^\s*[\w.-]+\s*=', line):
             flush_agg()
             agg = [line]
+            if "]" in line.split("#", 1)[0]:
+                flush_agg()
             continue
         if agg:
             agg.append(line)
-            if "]" in line:
+            if "]" in line.split("#", 1)[0]:
                 flush_agg()
             continue
         out.append(line)
@@ -778,12 +787,39 @@ def _surviving_dep_names(text: str) -> set:
     """改写后清单里仍存活的依赖槽名（非 dev 依赖节；features 引用的键域）。
     同名可同时是可选普通依赖与 dev 依赖（dioxus liveview 的 axum）——只删
     dev 槽时其 feature 引用仍合法，消毒不得触碰。"""
+    import tomllib
+
+    try:
+        data = tomllib.loads(text)
+    except Exception:
+        data = None
+
+    if isinstance(data, dict):
+        names = set()
+        for sec in ("dependencies", "build-dependencies"):
+            tbl = data.get(sec)
+            if isinstance(tbl, dict):
+                names.update(norm(str(k)) for k in tbl)
+        targets = data.get("target")
+        if isinstance(targets, dict):
+            for tv in targets.values():
+                if isinstance(tv, dict):
+                    for sec in ("dependencies", "build-dependencies"):
+                        tbl = tv.get(sec)
+                        if isinstance(tbl, dict):
+                            names.update(norm(str(k)) for k in tbl)
+        return names
+
     names = set()
     sec = ""
     for line in text.splitlines():
         s = line.strip()
         if s.startswith("["):
             sec = s.strip("[]").strip()
+            parts = [p.strip().strip("'\"") for p in sec.split(".")]
+            if len(parts) >= 2 and parts[-2] in ("dependencies", "build-dependencies"):
+                if not (parts[0] == "workspace"):
+                    names.add(norm(parts[-1]))
             continue
         m = re.match(r'^([\w.-]+)\s*=\s*', s)
         if not m:
@@ -795,9 +831,9 @@ def _surviving_dep_names(text: str) -> set:
         base = sec.rsplit(".", 1)[-1]  # target.'cfg'.dependencies → dependencies
         # 节名归一：dependencies / build-dependencies / target.*.dependencies；
         # dev-dependencies 与 dev-dependencies.x 除外
-        if base in ("dependencies", "build-dependencies", "dev-dependencies"):
-            if base != "dev-dependencies":
-                names.add(norm(m.group(1)))
+        if base in ("dependencies", "build-dependencies"):
+            dep_key = m.group(1).split(".", 1)[0]
+            names.add(norm(dep_key))
     return names
 
 

@@ -138,6 +138,44 @@ def write_seed_lock(root: Path, pins) -> int:
     return len(entries)
 
 
+def collect_requirements(root: Path) -> dict[str, set[str]]:
+    """预扫整个仓：包名 → 该包在依赖槽里出现过的全部版本要求。
+
+    同名多主版本并存时（awc 的 rustls 0.20/0.21/0.22/0.23 四个槽），SBOM 一般只
+    报活跃的那个主版本；用它去改其余三个槽等于伪造作者要求，故要先知道
+    「这个版本在本仓的某个槽里是不是本来就成立」。
+    """
+    reqs: dict[str, set[str]] = {}
+    for toml in sorted(root.rglob("Cargo.toml")):
+        rel = toml.relative_to(root)
+        if "target" in rel.parts or ".git" in rel.parts:
+            continue
+        try:
+            text = toml.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        section = ""
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("["):
+                section = s
+                continue
+            if not DEP_SECTION.match(section):
+                continue
+            m = re.match(r'^([\w.-]+)\s*=\s*(.+)$', s)
+            if not m:
+                continue
+            rest = m.group(2)
+            if re.search(r'\b(path|git)\s*=', rest):
+                continue
+            req = slot_requirement(rest)
+            if req is None:
+                continue
+            real = real_name(m.group(1), rest)
+            reqs.setdefault(norm(real), set()).add(req)
+    return reqs
+
+
 SEMVER_RE = re.compile(r'^\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$')
 
 
@@ -518,7 +556,7 @@ def pick_v2(resolver: dict | None, consumer_norm: str | None,
 
 
 def process_entry(key, first_line, namemap, stats, fname,
-                  resolver=None, consumer=None):
+                  resolver=None, consumer=None, repo_reqs=None):
     rest = first_line.split("=", 1)[1] if "=" in first_line else ""
     stripped = first_line.strip()
     real = real_name(key, rest)
@@ -542,6 +580,17 @@ def process_entry(key, first_line, namemap, stats, fname,
         if v2 and v2 != target[1]:
             target = ("pin", v2)
             stats.setdefault("v2_picked", []).append(f"{fname}:{key}={v2}")
+    # 只能用与作者要求相容的版本改动清单：作者写 `0.20` 而 SBOM 只报 `0.23.48` 时，
+    # 把 `=0.23.48` 塞进这个槽等于伪造了一个作者从未写过的要求（actix-web 的可选
+    # rustls 槽即如此：0.23 没有 dangerous_configuration 特性，整份依赖图解析失败）。
+    # 但只在该版本确实属于同名另一个槽时才让步；项目里根本用不上的版本（cdxgen 报
+    # 的 ignore 7.0.5）仍然按 SBOM 钉入并计失败，那是工具实打实报错的证据。
+    req = slot_requirement(rest)
+    if target[0] == "pin" and req is not None and not v2_satisfies(target[1], req):
+        others = (repo_reqs or {}).get(norm(real), set()) - {req}
+        if any(v2_satisfies(target[1], r) for r in others):
+            stats.setdefault("uncovered_pin", []).append(f"{fname}:{key} req={req} sbom={target[1]}")
+            return "keep_orig", first_line
     s = spec_for(target)
     if s is None:
         stats.setdefault("removed_noversion", []).append(f"{fname}:{key}")
@@ -620,13 +669,15 @@ def sanitize_features(text: str, removed: set) -> str:
 
 
 def transform_manifest(text, namemap, stats, fname, keep_unknown=False,
-                       resolver=None):
+                       resolver=None, repo_reqs=None):
     """依赖槽改写 + dev-dependencies 全组删除（含 [dev-dependencies.x] 包节）。
 
     keep_unknown=True（baseline 组）：非结构项依赖槽一律原样保留
     （作者版本要求不动），仅删 dev-dependencies。
     resolver 非 None 时启用 v2 选版链（逐消费者边 → 要求兼容 → 边兜底）；
-    consumer 取自本清单 [package].name（虚拟工作区根为 None）。"""
+    consumer 取自本清单 [package].name（虚拟工作区根为 None）。
+    repo_reqs 是预先扫出的「包名 → 本仓该包出现过的全部版本要求」，用于判断
+    SBOM 的版本是否属于同名的另一个主版本槽（见 process_entry 的说明）。"""
     lines = text.splitlines()
     out = []
     pend = None   # (header_line, dep_package_name, is_dev) 包节延迟到节尾决定去留
@@ -766,6 +817,15 @@ def transform_manifest(text, namemap, stats, fname, keep_unknown=False,
                     stats.setdefault("v2_picked", []).append(
                         f"{fname}:{mm.group(1)} [ws]={v2}")
             if target is not None and spec_for(target) is not None:
+                ws_req = slot_requirement(joined)
+                if target[0] == "pin" and ws_req is not None and not v2_satisfies(target[1], ws_req):
+                    others = (repo_reqs or {}).get(norm(mm.group(1)), set()) - {ws_req}
+                    if any(v2_satisfies(target[1], r) for r in others):
+                        stats.setdefault("uncovered_pin", []).append(
+                            f"{fname}:{mm.group(1)} [ws] req={ws_req} sbom={target[1]}")
+                        out.append(joined)
+                        i += 1
+                        continue
                 s = spec_for(target)
                 stats.setdefault("injected", []).append(f"{fname}:{mm.group(1)} [ws {s}]")
                 if target[0] == "pin":
@@ -786,7 +846,8 @@ def transform_manifest(text, namemap, stats, fname, keep_unknown=False,
             i += 1
             continue
         action, newln = process_entry(mm.group(1), joined, namemap, stats, fname,
-                                      resolver=resolver, consumer=consumer)
+                                      resolver=resolver, consumer=consumer,
+                                      repo_reqs=repo_reqs)
         if action == "emit":
             out.append(newln)
         elif action == "remove":
@@ -885,13 +946,15 @@ def graft(repo: str, resolver: dict | None, group: str):
         lk.unlink()  # 防御：T2 输入不应有锁文件
     nm = resolver["name"] if resolver else {}
     keep_unknown = resolver is None  # baseline：只删 dev-dependencies，作者版本要求原样
+    repo_reqs = {} if keep_unknown else collect_requirements(dst)
     for src in sorted(dst.rglob("Cargo.toml")):
         rel = src.relative_to(dst)
         if "target" in rel.parts:
             continue
         text = src.read_text(encoding="utf-8", errors="replace")
         new = transform_manifest(text, nm, stats, str(rel),
-                                 keep_unknown=keep_unknown, resolver=resolver)
+                                 keep_unknown=keep_unknown, resolver=resolver,
+                                 repo_reqs=repo_reqs)
         # 本文件删掉的全部槽位（无证据删除/未收录/开发依赖/开发包节）→ feature
         # 表消毒；dev_removed 含 baseline 在内的全组路径（[features] 引用开发
         # 依赖是合法清单，删槽必须连引用一起清）

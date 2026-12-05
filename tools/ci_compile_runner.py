@@ -238,6 +238,7 @@ def main() -> int:
     stats: dict = {}
     touched, bad = 0, []
     local_pkgs: set[str] = set()
+    repo_reqs = {} if baseline else P.collect_requirements(root)
     for toml in sorted(root.rglob("Cargo.toml")):
         rel = toml.relative_to(root)
         if "target" in rel.parts or ".git" in rel.parts:
@@ -251,7 +252,8 @@ def main() -> int:
         try:
             new = P.transform_manifest(text, namemap, stats, str(rel),
                                        keep_unknown=baseline,
-                                       resolver=None if baseline else resolver)
+                                       resolver=None if baseline else resolver,
+                                       repo_reqs=repo_reqs)
         except Exception as exc:  # noqa: BLE001
             bad.append(f"{rel}: {exc}")
             continue
